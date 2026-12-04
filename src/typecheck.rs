@@ -209,26 +209,25 @@ pub enum TypeError {
         #[label("not in scope")]
         span: SourceSpan,
     },
-    #[error("could not unify {left} with {right}")]
+    #[error("expected {expected}, but got {actual}")]
     #[diagnostic(code(typecheck::unification))]
     Unification {
-        left: String,
-        right: String,
-        #[label("this term")]
+        expected: String,
+        actual: String,
+        #[label("here")]
         span: SourceSpan,
     },
-    #[error("occurs check failed for {tp}")]
+    #[error("cannot construct infinite type")]
     #[diagnostic(code(typecheck::occurs_check))]
     OccursCheck {
-        tp: String,
-        #[label("this term")]
+        #[label("this term would require an infinite type")]
         span: SourceSpan,
     },
     #[error("type cannot be compared with '==' {tp}")]
     #[diagnostic(code(typecheck::equality))]
     Equality {
         tp: String,
-        #[label("this term")]
+        #[label("here")]
         span: SourceSpan,
     },
     #[error("cannot destructure in recursive let")]
@@ -249,10 +248,12 @@ pub enum TypeError {
         #[label("cannot include constructors here")]
         span: SourceSpan,
     },
-    #[error("arms of match must have same type")]
+    #[error("arms of match must have same type, expected {expected} but got {actual}")]
     #[diagnostic(code(typecheck::match_arms))]
     MatchArms {
-        #[label("this arm does not have the expected type")]
+        expected: String,
+        actual: String,
+        #[label("not the expected type")]
         span: SourceSpan,
     },
     #[error("unknown constructor")]
@@ -363,8 +364,8 @@ impl TypeChecker {
             ast::ExprKind::IfElse(condition, consequence, alternative) => {
                 self.rule_if(expr.span, condition, consequence, alternative)
             }
-            ast::ExprKind::Unary(op, e) => self.rule_unary(expr.span, *op, e),
-            ast::ExprKind::Binary(op, left, right) => self.rule_binary(expr.span, *op, left, right),
+            ast::ExprKind::Unary(op, e) => self.rule_unary(*op, e),
+            ast::ExprKind::Binary(op, left, right) => self.rule_binary(*op, left, right),
             ast::ExprKind::Tuple(elements) => self.rule_tuple(elements),
             ast::ExprKind::Constructor(id, index, args) => {
                 self.rule_constructor(expr.span, *id, *index, args)
@@ -504,27 +505,22 @@ impl TypeChecker {
         alternative: &ast::Expr,
     ) -> Result<TypeExpr> {
         let condition_tp = self.algorithm_j(condition)?;
-        self.unify(span, condition_tp, TypeExpr::Bool)?;
+        self.unify(condition.span, TypeExpr::Bool, condition_tp)?;
         let cons_tp = self.algorithm_j(consequence)?;
         let alt_tp = self.algorithm_j(alternative)?;
         self.unify(span, cons_tp.clone(), alt_tp)?;
         Ok(cons_tp)
     }
 
-    fn rule_unary(
-        &mut self,
-        span: ast::Span,
-        op: ast::UnaryOp,
-        expr: &ast::Expr,
-    ) -> Result<TypeExpr> {
+    fn rule_unary(&mut self, op: ast::UnaryOp, expr: &ast::Expr) -> Result<TypeExpr> {
         let tp = self.algorithm_j(expr)?;
         match op {
             ast::UnaryOp::Negate | ast::UnaryOp::BitNot => {
-                self.unify(span, tp, TypeExpr::Int)?;
+                self.unify(expr.span, TypeExpr::Int, tp)?;
                 Ok(TypeExpr::Int)
             }
             ast::UnaryOp::Not => {
-                self.unify(span, tp, TypeExpr::Bool)?;
+                self.unify(expr.span, TypeExpr::Bool, tp)?;
                 Ok(TypeExpr::Bool)
             }
         }
@@ -532,7 +528,6 @@ impl TypeChecker {
 
     fn rule_binary(
         &mut self,
-        span: ast::Span,
         op: ast::BinaryOp,
         left: &ast::Expr,
         right: &ast::Expr,
@@ -546,29 +541,29 @@ impl TypeChecker {
             | ast::BinaryOp::Div
             | ast::BinaryOp::BitAnd
             | ast::BinaryOp::BitOr => {
-                self.unify(span, l_tp, TypeExpr::Int)?;
-                self.unify(span, r_tp, TypeExpr::Int)?;
+                self.unify(left.span, TypeExpr::Int, l_tp)?;
+                self.unify(right.span, TypeExpr::Int, r_tp)?;
                 Ok(TypeExpr::Int)
             }
             ast::BinaryOp::Lt | ast::BinaryOp::Gt | ast::BinaryOp::Lte | ast::BinaryOp::Gte => {
-                self.unify(span, l_tp, TypeExpr::Int)?;
-                self.unify(span, r_tp, TypeExpr::Int)?;
+                self.unify(left.span, TypeExpr::Int, l_tp)?;
+                self.unify(right.span, TypeExpr::Int, r_tp)?;
                 Ok(TypeExpr::Bool)
             }
             ast::BinaryOp::Concat => {
-                self.unify(span, l_tp, TypeExpr::String)?;
-                self.unify(span, r_tp, TypeExpr::String)?;
+                self.unify(left.span, TypeExpr::String, l_tp)?;
+                self.unify(right.span, TypeExpr::String, r_tp)?;
                 Ok(TypeExpr::String)
             }
             ast::BinaryOp::And | ast::BinaryOp::Or => {
-                self.unify(span, l_tp, TypeExpr::Bool)?;
-                self.unify(span, r_tp, TypeExpr::Bool)?;
+                self.unify(left.span, TypeExpr::Bool, l_tp)?;
+                self.unify(right.span, TypeExpr::Bool, r_tp)?;
                 Ok(TypeExpr::Bool)
             }
             ast::BinaryOp::Eq => {
                 let a = self.new_unification_variable(true);
-                self.unify(span, l_tp, a.clone())?;
-                self.unify(span, r_tp, a)?;
+                self.unify(left.span, a.clone(), l_tp)?;
+                self.unify(right.span, a, r_tp)?;
                 Ok(TypeExpr::Bool)
             }
         }
@@ -602,7 +597,15 @@ impl TypeChecker {
             }
             self.unify(body.span, result.clone(), t_arm)
                 .map_err(|e| match e {
-                    TypeError::Unification { span, .. } => TypeError::MatchArms { span },
+                    TypeError::Unification {
+                        expected,
+                        actual,
+                        span,
+                    } => TypeError::MatchArms {
+                        expected,
+                        actual,
+                        span,
+                    },
                     e => e,
                 })?;
         }
@@ -646,7 +649,7 @@ impl TypeChecker {
                         span: pattern.span.into(),
                     })
                 } else {
-                    self.unify(pattern.span, Self::rule_lit(lit), (*t).clone())
+                    self.unify(pattern.span, (*t).clone(), Self::rule_lit(lit))
                 }
             }
             (ast::PatternKind::Wild | ast::PatternKind::Variable, t) => {
@@ -668,8 +671,8 @@ impl TypeChecker {
                     .collect();
                 self.unify(
                     pattern.span,
-                    TypeExpr::Product(fresh.clone().into()),
                     t.clone(),
+                    TypeExpr::Product(fresh.clone().into()),
                 )?;
                 for (p, v) in patterns.iter().zip(&fresh) {
                     self.unify_pattern(is_let, p, v, out)?;
@@ -711,7 +714,7 @@ impl TypeChecker {
                         span: pattern.span.into(),
                     });
                 }
-                self.unify(pattern.span, tp, t.clone())?;
+                self.unify(pattern.span, t.clone(), tp)?;
                 for (p, field) in patterns.iter().zip(&fields) {
                     self.unify_pattern(is_let, p, field, out)?;
                 }
@@ -771,7 +774,7 @@ impl TypeChecker {
                 Ok(())
             }
             other => Err(TypeError::Equality {
-                tp: other.with_names(&self.type_names).to_string(),
+                tp: self.display(&other),
                 span: span.into(),
             }),
         }
@@ -807,10 +810,15 @@ impl TypeChecker {
         }
     }
 
-    fn unify(&mut self, span: ast::Span, left_init: TypeExpr, right_init: TypeExpr) -> Result<()> {
-        let left = self.resolve(left_init);
-        let right = self.resolve(right_init);
-        match (left, right) {
+    fn unify(
+        &mut self,
+        span: ast::Span,
+        expected_init: TypeExpr,
+        actual_init: TypeExpr,
+    ) -> Result<()> {
+        let expected = self.resolve(expected_init);
+        let actual = self.resolve(actual_init);
+        match (expected, actual) {
             (TypeExpr::Unit, TypeExpr::Unit)
             | (TypeExpr::Bool, TypeExpr::Bool)
             | (TypeExpr::Char, TypeExpr::Char)
@@ -855,10 +863,7 @@ impl TypeChecker {
             }
             (TypeExpr::UnifVar(id), tp) | (tp, TypeExpr::UnifVar(id)) => {
                 if self.occurs(id, tp.clone()) {
-                    Err(TypeError::OccursCheck {
-                        tp: self.resolve(tp).with_names(&self.type_names).to_string(),
-                        span: span.into(),
-                    })
+                    Err(TypeError::OccursCheck { span: span.into() })
                 } else {
                     let idx = usize::try_from(id).unwrap();
                     if self.eq[idx] {
@@ -872,10 +877,27 @@ impl TypeChecker {
             }
             (l, r) if l == r => Ok(()),
             (l, r) => Err(TypeError::Unification {
-                left: l.with_names(&self.type_names).to_string(),
-                right: r.with_names(&self.type_names).to_string(),
+                expected: self.display(&l),
+                actual: self.display(&r),
                 span: span.into(),
             }),
+        }
+    }
+
+    fn display(&mut self, tp: &TypeExpr) -> String {
+        self.zonk(tp).with_names(&self.type_names).to_string()
+    }
+
+    fn zonk(&mut self, tp: &TypeExpr) -> TypeExpr {
+        match self.resolve(tp.clone()) {
+            TypeExpr::Arrow(src, tgt) => TypeExpr::arrow(self.zonk(&src), self.zonk(&tgt)),
+            TypeExpr::Named(id, args) => {
+                TypeExpr::Named(id, args.iter().map(|a| self.zonk(a)).collect())
+            }
+            TypeExpr::Product(elts) => {
+                TypeExpr::Product(elts.iter().map(|e| self.zonk(e)).collect())
+            }
+            other => other,
         }
     }
 
