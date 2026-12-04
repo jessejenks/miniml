@@ -256,6 +256,13 @@ pub enum TypeError {
         #[label("not the expected type")]
         span: SourceSpan,
     },
+    #[error("cannot call a non-function (type {tp})")]
+    #[diagnostic(code(typecheck::not_a_function))]
+    NotAFunction {
+        tp: String,
+        #[label("not a function")]
+        span: SourceSpan,
+    },
     #[error("unknown constructor")]
     #[diagnostic(code(typecheck::unknown_constructor))]
     UnknownConstructor {
@@ -354,7 +361,7 @@ impl TypeChecker {
             ast::ExprKind::Literal(lit) => Ok(Self::rule_lit(lit)),
             ast::ExprKind::BoundVariable(index) => self.rule_var(expr.span, *index),
             ast::ExprKind::FreeVariable(name) => self.rule_free_var(expr.span, name.clone()),
-            ast::ExprKind::Application(left, right) => self.rule_app(expr.span, left, right),
+            ast::ExprKind::Application(left, right) => self.rule_app(left, right),
             ast::ExprKind::Abstraction(_, body) => self.rule_abs(body),
             ast::ExprKind::LetIn(false, pattern, e, body) => self.rule_let(pattern, e, body),
             ast::ExprKind::LetIn(true, pattern, e, body) => {
@@ -405,21 +412,46 @@ impl TypeChecker {
         }
     }
 
-    fn rule_app(
-        &mut self,
-        span: ast::Span,
-        left: &ast::Expr,
-        right: &ast::Expr,
-    ) -> Result<TypeExpr> {
+    fn rule_app(&mut self, left: &ast::Expr, right: &ast::Expr) -> Result<TypeExpr> {
+        // Instead of the textbook rule
+        // Γ ⊢ e₁ : τ₁    Γ ⊢ e₂ : τ₂    unify(τ₁, τ₂ → τ̂)
+        // ──────────────────────────────────────────────── App
+        //                Γ ⊢ e₁ e₂ : τ̂
+        // we use something like the following, which gives slightly better errors
+        // since we unify against the parameter type instead of the whole arrow type
+        //
+        // Γ ⊢ e₁ : τ₁    match_arrow(τ₁) = τₛ → τₜ    Γ ⊢ e₂ : τ₂    unify(τₛ, τ₂)
+        // ─────────────────────────────────────────────────────────────────────── App
+        //                Γ ⊢ e₁ e₂ : τₜ
+        //
+        // ──────────────────────────────
+        // match_arrow(τ₁ → τ₂) = τ₁ → τ₂
+        //
+        //    unify(τ̂₁ → τ̂₂, τ̂)
+        // ────────────────────────
+        // match_arrow(τ̂) = τ̂₁ → τ̂₂
         let t1 = self.algorithm_j(left)?;
+        let (s, t) = self.match_arrow(left.span, &t1)?;
         let t2 = self.algorithm_j(right)?;
-        let t_prime = self.new_unification_variable(false);
-        self.unify(
-            span,
-            &t1,
-            &TypeExpr::Arrow(Rc::new(t2), Rc::new(t_prime.clone())),
-        )?;
-        Ok(t_prime)
+        self.unify(right.span, &s, &t2)?;
+        Ok(t)
+    }
+
+    fn match_arrow(&mut self, span: ast::Span, tp: &TypeExpr) -> Result<(TypeExpr, TypeExpr)> {
+        match self.resolve(tp) {
+            TypeExpr::Arrow(src, tgt) => Ok(((*src).clone(), (*tgt).clone())),
+            var @ TypeExpr::UnifVar(_) => {
+                let src = self.new_unification_variable(false);
+                let tgt = self.new_unification_variable(false);
+                let arrow = TypeExpr::arrow(src.clone(), tgt.clone());
+                self.unify(span, &arrow, &var)?;
+                Ok((src, tgt))
+            }
+            other => Err(TypeError::NotAFunction {
+                tp: self.display(&other),
+                span: span.into(),
+            }),
+        }
     }
 
     fn rule_abs(&mut self, body: &ast::Expr) -> Result<TypeExpr> {
@@ -620,16 +652,18 @@ impl TypeChecker {
     ) -> Result<TypeExpr> {
         let scheme = self.get_constructor_scheme(span, id, index)?;
         let mut tp = self.instantiate(&scheme);
-        for arg in args {
-            // same as rule_app for each arg
+        for (i, arg) in args.iter().enumerate() {
+            // similar to rule_app for each arg
+            let TypeExpr::Arrow(src, tgt) = tp else {
+                return Err(TypeError::WrongConstructorArity {
+                    expected: i,
+                    actual: args.len(),
+                    span: span.into(),
+                });
+            };
             let t2 = self.algorithm_j(arg)?;
-            let t_prime = self.new_unification_variable(false);
-            self.unify(
-                arg.span,
-                &tp,
-                &TypeExpr::Arrow(Rc::new(t2), Rc::new(t_prime.clone())),
-            )?;
-            tp = t_prime;
+            self.unify(arg.span, &src, &t2)?;
+            tp = (*tgt).clone();
         }
         Ok(tp)
     }
@@ -1317,7 +1351,7 @@ mod tests {
             Err(TypeError::Unification { .. })
         ));
         assert!(matches!(check("!1"), Err(TypeError::Unification { .. })));
-        assert!(matches!(check("1 2"), Err(TypeError::Unification { .. })));
+        assert!(matches!(check("1 2"), Err(TypeError::NotAFunction { .. })));
         assert!(matches!(
             check("if 1 then 2 else 3"),
             Err(TypeError::Unification { .. })
@@ -1457,7 +1491,7 @@ mod tests {
                 ),
                 span: (0..0).into(),
             }),
-            Err(TypeError::Unification { .. })
+            Err(TypeError::WrongConstructorArity { .. })
         ));
         // too few arguments is not an error, but should not actually happen in practice
         let tp = checker
