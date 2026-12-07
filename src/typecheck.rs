@@ -216,6 +216,8 @@ pub enum TypeError {
         actual: String,
         #[label("here")]
         span: SourceSpan,
+        #[help]
+        note: Option<String>,
     },
     #[error("cannot construct infinite type")]
     #[diagnostic(code(typecheck::occurs_check))]
@@ -632,6 +634,7 @@ impl TypeChecker {
                         expected,
                         actual,
                         span,
+                        ..
                     } => TypeError::MatchArms {
                         expected,
                         actual,
@@ -785,9 +788,7 @@ impl TypeChecker {
             TypeExpr::Named(id, elts) => {
                 if !self.fields_allow_equality(id, &mut HashSet::new()) {
                     return Err(TypeError::Equality {
-                        tp: TypeExpr::Named(id, elts)
-                            .with_names(&self.type_names)
-                            .to_string(),
+                        tp: self.display(&TypeExpr::Named(id, elts)),
                         span: span.into(),
                     });
                 }
@@ -845,6 +846,34 @@ impl TypeChecker {
         expected_init: &TypeExpr,
         actual_init: &TypeExpr,
     ) -> Result<()> {
+        self.unify_inner(span, expected_init, actual_init)
+            .map_err(|e| match e {
+                TypeError::Unification {
+                    expected: expected_inner,
+                    actual: actual_inner,
+                    ..
+                } => {
+                    let expected = self.display(expected_init);
+                    let actual = self.display(actual_init);
+                    let note = (expected_inner != expected || actual_inner != actual)
+                        .then(|| format!("{expected_inner} is not compatible with {actual_inner}"));
+                    TypeError::Unification {
+                        expected,
+                        actual,
+                        span: span.into(),
+                        note,
+                    }
+                }
+                e => e,
+            })
+    }
+
+    fn unify_inner(
+        &mut self,
+        span: ast::Span,
+        expected_init: &TypeExpr,
+        actual_init: &TypeExpr,
+    ) -> Result<()> {
         let expected = self.resolve(expected_init);
         let actual = self.resolve(actual_init);
         match (expected, actual) {
@@ -854,20 +883,20 @@ impl TypeChecker {
             | (TypeExpr::Int, TypeExpr::Int)
             | (TypeExpr::String, TypeExpr::String) => Ok(()),
             (TypeExpr::Arrow(ss, st), TypeExpr::Arrow(ts, tt)) => {
-                self.unify(span, &ss, &ts)?;
-                self.unify(span, &st, &tt)
+                self.unify_inner(span, &ss, &ts)?;
+                self.unify_inner(span, &st, &tt)
             }
             (TypeExpr::Named(l_id, ls), TypeExpr::Named(r_id, rs))
                 if l_id == r_id && ls.len() == rs.len() =>
             {
                 for (l, r) in ls.iter().zip(rs.iter()) {
-                    self.unify(span, l, r)?;
+                    self.unify_inner(span, l, r)?;
                 }
                 Ok(())
             }
             (TypeExpr::Product(ls), TypeExpr::Product(rs)) if ls.len() == rs.len() => {
                 for (l, r) in ls.iter().zip(rs.iter()) {
-                    self.unify(span, l, r)?;
+                    self.unify_inner(span, l, r)?;
                 }
                 Ok(())
             }
@@ -909,6 +938,7 @@ impl TypeChecker {
                 expected: self.display(&l),
                 actual: self.display(&r),
                 span: span.into(),
+                note: None,
             }),
         }
     }
