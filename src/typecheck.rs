@@ -277,6 +277,14 @@ pub enum TypeError {
     },
 }
 
+enum UnifyError {
+    Clash {
+        expected: TypeExpr,
+        actual: TypeExpr,
+    },
+    Other(TypeError),
+}
+
 type Result<T> = std::result::Result<T, TypeError>;
 
 pub struct TypeChecker {
@@ -878,13 +886,20 @@ impl TypeChecker {
         let actual_origin = self.origin(actual_init);
         self.unify_inner(span, expected_init, actual_init)
             .map_err(|e| match e {
-                TypeError::Unification {
+                UnifyError::Clash {
                     expected: expected_inner,
                     actual: actual_inner,
                     ..
                 } => {
-                    let expected = self.display(expected_init);
-                    let actual = self.display(actual_init);
+                    let [expected, actual, expected_inner, actual_inner] = self
+                        .display_together(&[
+                            expected_init,
+                            actual_init,
+                            &expected_inner,
+                            &actual_inner,
+                        ])
+                        .try_into()
+                        .unwrap();
                     let mut origins = vec![];
                     if let Some(expected_origin) = expected_origin
                         && expected_origin != span
@@ -912,7 +927,7 @@ impl TypeChecker {
                         note,
                     }
                 }
-                e => e,
+                UnifyError::Other(e) => e,
             })
     }
 
@@ -921,7 +936,7 @@ impl TypeChecker {
         span: ast::Span,
         expected_init: &TypeExpr,
         actual_init: &TypeExpr,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), UnifyError> {
         let expected = self.resolve(expected_init);
         let actual = self.resolve(actual_init);
         match (expected, actual) {
@@ -971,11 +986,14 @@ impl TypeChecker {
             }
             (TypeExpr::UnifVar(id), tp) | (tp, TypeExpr::UnifVar(id)) => {
                 if self.occurs(id, &tp) {
-                    Err(TypeError::OccursCheck { span: span.into() })
+                    Err(UnifyError::Other(TypeError::OccursCheck {
+                        span: span.into(),
+                    }))
                 } else {
                     let idx = usize::try_from(id).unwrap();
                     if self.eq[idx] {
-                        self.require_equality(span, &tp)?;
+                        self.require_equality(span, &tp)
+                            .map_err(UnifyError::Other)?;
                     }
                     let level = self.levels[idx];
                     self.lower_levels(&tp, level);
@@ -985,18 +1003,56 @@ impl TypeChecker {
                 }
             }
             (l, r) if l == r => Ok(()),
-            (l, r) => Err(TypeError::Unification {
-                expected: self.display(&l),
-                actual: self.display(&r),
-                span: span.into(),
-                origins: Vec::new(),
-                note: None,
+            (l, r) => Err(UnifyError::Clash {
+                expected: l,
+                actual: r,
             }),
         }
     }
 
     fn display(&mut self, tp: &TypeExpr) -> String {
-        self.zonk(tp).with_names(&self.type_names).to_string()
+        let mut renaming = HashMap::new();
+        Self::renumber_unification_vars(&self.zonk(tp), &mut renaming)
+            .with_names(&self.type_names)
+            .to_string()
+    }
+
+    fn display_together(&mut self, types: &[&TypeExpr]) -> Vec<String> {
+        let zonked: Vec<TypeExpr> = types.iter().map(|tp| self.zonk(tp)).collect();
+        let mut renaming = HashMap::new();
+        zonked
+            .iter()
+            .map(|tp| {
+                Self::renumber_unification_vars(tp, &mut renaming)
+                    .with_names(&self.type_names)
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn renumber_unification_vars(tp: &TypeExpr, renaming: &mut HashMap<u32, u32>) -> TypeExpr {
+        match tp {
+            TypeExpr::UnifVar(id) => {
+                let next = u32::try_from(renaming.len()).unwrap();
+                TypeExpr::UnifVar(*renaming.entry(*id).or_insert(next))
+            }
+            TypeExpr::Arrow(src, tgt) => TypeExpr::arrow(
+                Self::renumber_unification_vars(src, renaming),
+                Self::renumber_unification_vars(tgt, renaming),
+            ),
+            TypeExpr::Named(id, args) => TypeExpr::Named(
+                *id,
+                args.iter()
+                    .map(|a| Self::renumber_unification_vars(a, renaming))
+                    .collect(),
+            ),
+            TypeExpr::Product(elts) => TypeExpr::Product(
+                elts.iter()
+                    .map(|e| Self::renumber_unification_vars(e, renaming))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
     }
 
     fn zonk(&mut self, tp: &TypeExpr) -> TypeExpr {
