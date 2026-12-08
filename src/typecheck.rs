@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
 };
 
-use miette::{Diagnostic, SourceSpan};
+use miette::{Diagnostic, LabeledSpan, SourceSpan};
 use thiserror::Error;
 
 use crate::ast;
@@ -214,8 +214,10 @@ pub enum TypeError {
     Unification {
         expected: String,
         actual: String,
-        #[label("here")]
+        #[label("expected {expected} here")]
         span: SourceSpan,
+        #[label(collection)]
+        origins: Vec<LabeledSpan>,
         #[help]
         note: Option<String>,
     },
@@ -248,14 +250,6 @@ pub enum TypeError {
     #[diagnostic(code(typecheck::pattern_contains_constructors))]
     PatternContainsConstructors {
         #[label("cannot include constructors here")]
-        span: SourceSpan,
-    },
-    #[error("arms of match must have same type, expected {expected} but got {actual}")]
-    #[diagnostic(code(typecheck::match_arms))]
-    MatchArms {
-        expected: String,
-        actual: String,
-        #[label("not the expected type")]
         span: SourceSpan,
     },
     #[error("cannot call a non-function (type {tp})")]
@@ -291,6 +285,7 @@ pub struct TypeChecker {
     fields: Vec<Vec<Vec<TypeExpr>>>,
     context: Vec<Scheme>,
     substitution: Vec<Option<TypeExpr>>,
+    solved_at: Vec<Option<ast::Span>>, // where unification constraints come from
     bindings: Vec<(ast::Span, Scheme)>,
     eq: Vec<bool>, // which type variables can be compared with ==
     levels: Vec<i64>,
@@ -306,6 +301,7 @@ impl TypeChecker {
             fields: Vec::new(),
             context: Vec::new(),
             substitution: Vec::new(),
+            solved_at: Vec::new(),
             bindings: Vec::new(),
             eq: Vec::new(),
             levels: Vec::new(),
@@ -315,8 +311,9 @@ impl TypeChecker {
     }
 
     pub fn infer(&mut self, expr: &ast::Expr) -> Result<Scheme> {
-        let tp = self.algorithm_j(expr)?;
-        let scheme = self.generalize_at_level(&tp, -1);
+        let alpha = self.new_unification_variable(false);
+        self.check(&alpha, expr)?;
+        let scheme = self.generalize_at_level(&alpha, -1);
         Ok(scheme)
     }
 
@@ -366,9 +363,7 @@ impl TypeChecker {
             ast::ExprKind::Application(left, right) => self.rule_app(left, right),
             ast::ExprKind::Abstraction(_, body) => self.rule_abs(body),
             ast::ExprKind::LetIn(false, pattern, e, body) => self.rule_let(pattern, e, body),
-            ast::ExprKind::LetIn(true, pattern, e, body) => {
-                self.rule_let_rec(expr.span, pattern, e, body)
-            }
+            ast::ExprKind::LetIn(true, pattern, e, body) => self.rule_let_rec(pattern, e, body),
             ast::ExprKind::IfElse(condition, consequence, alternative) => {
                 self.rule_if(expr.span, condition, consequence, alternative)
             }
@@ -378,8 +373,60 @@ impl TypeChecker {
             ast::ExprKind::Constructor(id, index, args) => {
                 self.rule_constructor(expr.span, *id, *index, args)
             }
-            ast::ExprKind::Match(scrutinee, arms) => self.rule_match(scrutinee, arms),
+            ast::ExprKind::Match(_, _) => self.rule_match(expr),
         }
+    }
+
+    // algorithm M
+    fn check(&mut self, expected: &TypeExpr, expr: &ast::Expr) -> Result<()> {
+        let span = expr.span;
+        match &expr.kind {
+            ast::ExprKind::Abstraction(_, body) => {
+                let s = self.new_unification_variable(false);
+                let t = self.new_unification_variable(false);
+                self.unify(span, expected, &TypeExpr::arrow(s.clone(), t.clone()))?;
+                self.context.push(Scheme::as_monotype(s));
+                self.check(&t, body)?;
+                self.context.pop();
+            }
+            ast::ExprKind::LetIn(false, pattern, e, body) => {
+                let pop_count = self.bind_let(pattern, e)?;
+                self.check(expected, body)?;
+                for _ in 0..pop_count {
+                    self.context.pop();
+                }
+            }
+            ast::ExprKind::LetIn(true, pattern, e, body) => {
+                self.bind_let_rec(pattern, e)?;
+                self.check(expected, body)?;
+                self.context.pop();
+            }
+            ast::ExprKind::IfElse(condition, consequence, alternative) => {
+                self.check(&TypeExpr::Bool, condition)?;
+                self.check(expected, consequence)?;
+                self.check(expected, alternative)?;
+            }
+            ast::ExprKind::Match(scrutinee, arms) => {
+                let t = self.algorithm_j(scrutinee)?;
+                for (pattern, body) in arms {
+                    let mut leaves = Vec::new();
+                    self.unify_pattern(false, pattern, &t, &mut leaves)?;
+                    let pop_count = leaves.len();
+                    for (_, tp) in leaves {
+                        self.context.push(Scheme::as_monotype(tp));
+                    }
+                    self.check(expected, body)?;
+                    for _ in 0..pop_count {
+                        self.context.pop();
+                    }
+                }
+            }
+            _ => {
+                let actual = self.algorithm_j(expr)?;
+                self.unify(span, expected, &actual)?;
+            }
+        }
+        Ok(())
     }
 
     fn rule_lit(lit: &ast::Literal) -> TypeExpr {
@@ -423,8 +470,8 @@ impl TypeChecker {
         // since we unify against the parameter type instead of the whole arrow type
         //
         // Γ ⊢ e₁ : τ₁    match_arrow(τ₁) = τₛ → τₜ    Γ ⊢ e₂ : τ₂    unify(τₛ, τ₂)
-        // ─────────────────────────────────────────────────────────────────────── App
-        //                Γ ⊢ e₁ e₂ : τₜ
+        // ──────────────────────────────────────────────────────────────────────── App
+        //                              Γ ⊢ e₁ e₂ : τ̂
         //
         // ──────────────────────────────
         // match_arrow(τ₁ → τ₂) = τ₁ → τ₂
@@ -434,8 +481,7 @@ impl TypeChecker {
         // match_arrow(τ̂) = τ̂₁ → τ̂₂
         let t1 = self.algorithm_j(left)?;
         let (s, t) = self.match_arrow(left.span, &t1)?;
-        let t2 = self.algorithm_j(right)?;
-        self.unify(right.span, &s, &t2)?;
+        self.check(&s, right)?;
         Ok(t)
     }
 
@@ -470,6 +516,15 @@ impl TypeChecker {
         expr: &ast::Expr,
         body: &ast::Expr,
     ) -> Result<TypeExpr> {
+        let pop_count = self.bind_let(pattern, expr)?;
+        let t = self.algorithm_j(body)?;
+        for _ in 0..pop_count {
+            self.context.pop();
+        }
+        Ok(t)
+    }
+
+    fn bind_let(&mut self, pattern: &ast::Pattern, expr: &ast::Expr) -> Result<usize> {
         self.current_level += 1;
         let t_prime = self.algorithm_j(expr)?;
         let mut leaves = Vec::new();
@@ -481,26 +536,27 @@ impl TypeChecker {
             self.bindings.push((span, t_gen.clone()));
             self.context.push(t_gen);
         }
-        let t = self.algorithm_j(body)?;
-        for _ in 0..pop_count {
-            self.context.pop();
-        }
-        Ok(t)
+        Ok(pop_count)
     }
 
     fn rule_let_rec(
         &mut self,
-        span: ast::Span,
         pattern: &ast::Pattern,
         expr: &ast::Expr,
         body: &ast::Expr,
     ) -> Result<TypeExpr> {
+        self.bind_let_rec(pattern, expr)?;
+        let t = self.algorithm_j(body)?;
+        self.context.pop();
+        Ok(t)
+    }
+
+    fn bind_let_rec(&mut self, pattern: &ast::Pattern, expr: &ast::Expr) -> Result<()> {
         self.current_level += 1;
         let t_prime = self.new_unification_variable(false);
         self.context.push(Scheme::as_monotype(t_prime.clone()));
-        let t1 = self.algorithm_j(expr)?;
+        self.check(&t_prime, expr)?;
         self.context.pop();
-        self.unify(span, &t_prime, &t1)?;
         self.current_level -= 1;
         let t_prime_gen = self.generalize(&t_prime);
         match &pattern.kind {
@@ -525,9 +581,7 @@ impl TypeChecker {
             }
         }
         self.context.push(t_prime_gen);
-        let t = self.algorithm_j(body)?;
-        self.context.pop();
-        Ok(t)
+        Ok(())
     }
 
     fn rule_if(
@@ -537,8 +591,7 @@ impl TypeChecker {
         consequence: &ast::Expr,
         alternative: &ast::Expr,
     ) -> Result<TypeExpr> {
-        let condition_tp = self.algorithm_j(condition)?;
-        self.unify(condition.span, &TypeExpr::Bool, &condition_tp)?;
+        self.check(&TypeExpr::Bool, condition)?;
         let cons_tp = self.algorithm_j(consequence)?;
         let alt_tp = self.algorithm_j(alternative)?;
         self.unify(span, &cons_tp, &alt_tp)?;
@@ -546,14 +599,13 @@ impl TypeChecker {
     }
 
     fn rule_unary(&mut self, op: ast::UnaryOp, expr: &ast::Expr) -> Result<TypeExpr> {
-        let tp = self.algorithm_j(expr)?;
         match op {
             ast::UnaryOp::Negate | ast::UnaryOp::BitNot => {
-                self.unify(expr.span, &TypeExpr::Int, &tp)?;
+                self.check(&TypeExpr::Int, expr)?;
                 Ok(TypeExpr::Int)
             }
             ast::UnaryOp::Not => {
-                self.unify(expr.span, &TypeExpr::Bool, &tp)?;
+                self.check(&TypeExpr::Bool, expr)?;
                 Ok(TypeExpr::Bool)
             }
         }
@@ -565,8 +617,6 @@ impl TypeChecker {
         left: &ast::Expr,
         right: &ast::Expr,
     ) -> Result<TypeExpr> {
-        let l_tp = self.algorithm_j(left)?;
-        let r_tp = self.algorithm_j(right)?;
         match op {
             ast::BinaryOp::Add
             | ast::BinaryOp::Sub
@@ -574,29 +624,29 @@ impl TypeChecker {
             | ast::BinaryOp::Div
             | ast::BinaryOp::BitAnd
             | ast::BinaryOp::BitOr => {
-                self.unify(left.span, &TypeExpr::Int, &l_tp)?;
-                self.unify(right.span, &TypeExpr::Int, &r_tp)?;
+                self.check(&TypeExpr::Int, left)?;
+                self.check(&TypeExpr::Int, right)?;
                 Ok(TypeExpr::Int)
             }
             ast::BinaryOp::Lt | ast::BinaryOp::Gt | ast::BinaryOp::Lte | ast::BinaryOp::Gte => {
-                self.unify(left.span, &TypeExpr::Int, &l_tp)?;
-                self.unify(right.span, &TypeExpr::Int, &r_tp)?;
+                self.check(&TypeExpr::Int, left)?;
+                self.check(&TypeExpr::Int, right)?;
                 Ok(TypeExpr::Bool)
             }
             ast::BinaryOp::Concat => {
-                self.unify(left.span, &TypeExpr::String, &l_tp)?;
-                self.unify(right.span, &TypeExpr::String, &r_tp)?;
+                self.check(&TypeExpr::String, left)?;
+                self.check(&TypeExpr::String, right)?;
                 Ok(TypeExpr::String)
             }
             ast::BinaryOp::And | ast::BinaryOp::Or => {
-                self.unify(left.span, &TypeExpr::Bool, &l_tp)?;
-                self.unify(right.span, &TypeExpr::Bool, &r_tp)?;
+                self.check(&TypeExpr::Bool, left)?;
+                self.check(&TypeExpr::Bool, right)?;
                 Ok(TypeExpr::Bool)
             }
             ast::BinaryOp::Eq => {
                 let a = self.new_unification_variable(true);
-                self.unify(left.span, &a, &l_tp)?;
-                self.unify(right.span, &a, &r_tp)?;
+                self.check(&a, left)?;
+                self.check(&a, right)?;
                 Ok(TypeExpr::Bool)
             }
         }
@@ -610,40 +660,10 @@ impl TypeChecker {
         Ok(TypeExpr::Product(elts.into()))
     }
 
-    fn rule_match(
-        &mut self,
-        scrutinee: &ast::Expr,
-        arms: &[(ast::Pattern, ast::Expr)],
-    ) -> Result<TypeExpr> {
-        let t = self.algorithm_j(scrutinee)?;
-        let result = self.new_unification_variable(false);
-        for (pattern, body) in arms {
-            let mut leaves = Vec::new();
-            self.unify_pattern(false, pattern, &t, &mut leaves)?;
-            let pop_count = leaves.len();
-            for (_, tp) in leaves {
-                self.context.push(Scheme::as_monotype(tp));
-            }
-            let t_arm = self.algorithm_j(body)?;
-            for _ in 0..pop_count {
-                self.context.pop();
-            }
-            self.unify(body.span, &result, &t_arm)
-                .map_err(|e| match e {
-                    TypeError::Unification {
-                        expected,
-                        actual,
-                        span,
-                        ..
-                    } => TypeError::MatchArms {
-                        expected,
-                        actual,
-                        span,
-                    },
-                    e => e,
-                })?;
-        }
-        Ok(result)
+    fn rule_match(&mut self, expr: &ast::Expr) -> Result<TypeExpr> {
+        let alpha = self.new_unification_variable(false);
+        self.check(&alpha, expr)?;
+        Ok(alpha)
     }
 
     fn rule_constructor(
@@ -664,8 +684,7 @@ impl TypeChecker {
                     span: span.into(),
                 });
             };
-            let t2 = self.algorithm_j(arg)?;
-            self.unify(arg.span, &src, &t2)?;
+            self.check(&src, arg)?;
             tp = (*tgt).clone();
         }
         Ok(tp)
@@ -772,6 +791,7 @@ impl TypeChecker {
         self.eq.push(is_eq);
         self.levels.push(self.current_level);
         self.substitution.push(None);
+        self.solved_at.push(None);
         TypeExpr::UnifVar(id)
     }
 
@@ -840,12 +860,22 @@ impl TypeChecker {
         }
     }
 
+    fn origin(&mut self, tp: &TypeExpr) -> Option<ast::Span> {
+        let TypeExpr::UnifVar(id) = tp else {
+            return None;
+        };
+        self.resolve(tp);
+        self.solved_at[usize::try_from(*id).unwrap()]
+    }
+
     fn unify(
         &mut self,
         span: ast::Span,
         expected_init: &TypeExpr,
         actual_init: &TypeExpr,
     ) -> Result<()> {
+        let expected_origin = self.origin(expected_init);
+        let actual_origin = self.origin(actual_init);
         self.unify_inner(span, expected_init, actual_init)
             .map_err(|e| match e {
                 TypeError::Unification {
@@ -855,12 +885,30 @@ impl TypeChecker {
                 } => {
                     let expected = self.display(expected_init);
                     let actual = self.display(actual_init);
+                    let mut origins = vec![];
+                    if let Some(expected_origin) = expected_origin
+                        && expected_origin != span
+                    {
+                        origins.push(LabeledSpan::new_with_span(
+                            Some(format!("expected type {expected} comes from here")),
+                            expected_origin,
+                        ));
+                    }
+                    if let Some(actual_origin) = actual_origin
+                        && actual_origin != span
+                    {
+                        origins.push(LabeledSpan::new_with_span(
+                            Some(format!("actual type {actual} comes from here")),
+                            actual_origin,
+                        ));
+                    }
                     let note = (expected_inner != expected || actual_inner != actual)
                         .then(|| format!("{expected_inner} is not compatible with {actual_inner}"));
                     TypeError::Unification {
                         expected,
                         actual,
                         span: span.into(),
+                        origins,
                         note,
                     }
                 }
@@ -911,10 +959,12 @@ impl TypeChecker {
                 if self.levels[l_idx] <= self.levels[r_idx] {
                     self.levels[r_idx] = self.levels[l_idx];
                     self.substitution[l_idx] = Some(TypeExpr::UnifVar(r_id));
+                    self.solved_at[l_idx] = Some(span);
                     self.eq[r_idx] |= self.eq[l_idx];
                 } else {
                     self.levels[l_idx] = self.levels[r_idx];
                     self.substitution[r_idx] = Some(TypeExpr::UnifVar(l_id));
+                    self.solved_at[r_idx] = Some(span);
                     self.eq[l_idx] |= self.eq[r_idx];
                 }
                 Ok(())
@@ -930,6 +980,7 @@ impl TypeChecker {
                     let level = self.levels[idx];
                     self.lower_levels(&tp, level);
                     self.substitution[idx] = Some(tp);
+                    self.solved_at[idx] = Some(span);
                     Ok(())
                 }
             }
@@ -938,6 +989,7 @@ impl TypeChecker {
                 expected: self.display(&l),
                 actual: self.display(&r),
                 span: span.into(),
+                origins: Vec::new(),
                 note: None,
             }),
         }
@@ -973,9 +1025,13 @@ impl TypeChecker {
                 let result = self.substitution[index(id)]
                     .clone()
                     .unwrap_or(TypeExpr::UnifVar(id));
+                let origin = self.solved_at[index(id)];
                 // path compress
                 for var in path {
                     self.substitution[index(var)] = Some(result.clone());
+                    if origin.is_some() {
+                        self.solved_at[index(var)] = origin;
+                    }
                 }
                 result
             }
@@ -1423,7 +1479,7 @@ mod tests {
         ));
         assert!(matches!(
             check("match 1 { 1 => true, _ => 2 }"),
-            Err(TypeError::MatchArms { .. })
+            Err(TypeError::Unification { .. })
         ));
         // pattern doesn't fit the scrutinee
         assert!(matches!(
